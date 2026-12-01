@@ -421,12 +421,8 @@ fake_404 = """<!DOCTYPE html>
 _model_cache = {}
 _model_cache_lock = threading.Lock()
 FREE_MODELS_FALLBACK = [
-    'llama-3.3-70b-versatile',
-    'llama-3.1-8b-instant',
-    'llama3-70b-8192',
-    'llama3-8b-8192',
-    'gemma2-9b-it',
-    'mistral-saba-24b',
+    'openai/gpt-oss-20b',           # GPT OSS - tốt nhất cho captcha
+    'qwen/qwen3.8-27b',             # Qwen 3.8 27B - reasoning tốt
 ]
 
 def fetch_models_for_key(api_key):
@@ -442,13 +438,23 @@ def fetch_models_for_key(api_key):
         if resp.status_code == 200:
             data = resp.json()
             models = [m['id'] for m in data.get('data', []) if 'id' in m]
-            priority = ['70b', '90b', '32b', '27b', '13b', '9b', '8b', '7b']
+            
+            # Ưu tiên models tốt nhất cho captcha solver
+            priority_models = ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b']
+            priority_list = ['70b', '90b', '32b', '27b', '13b', '9b', '8b', '7b']
+            
             def model_priority(mid):
                 ml = mid.lower()
-                for i, p in enumerate(priority):
+                # Ưu tiên models đặc biệt
+                for i, pm in enumerate(priority_models):
+                    if pm.lower() in ml:
+                        return i - 100  # Âm để ở đầu
+                # Sau đó ưu tiên theo kích thước
+                for i, p in enumerate(priority_list):
                     if p in ml:
                         return i
-                return len(priority)
+                return len(priority_list)
+            
             models.sort(key=model_priority)
             if models:
                 with _model_cache_lock:
@@ -510,31 +516,47 @@ def load_keys():
     return keys
 
 def clean_answer(answer):
+    """Làm sạch đáp án: bỏ punctuation, dấu, giải thích"""
     answer = answer.strip().strip('"\'')
+    # Bỏ thinking tags
+    answer = re.sub(r'<think>.*?</think>', '', answer, flags=re.DOTALL | re.IGNORECASE)
+    # Bỏ punctuation
     answer = re.sub(r'[.,!?;:()\[\]{}]', '', answer)
-    answer = re.sub(r'^(đáp án:|answer:|a:|ans:)\s*', '', answer, flags=re.IGNORECASE)
+    # Bỏ prefix thông thường
+    answer = re.sub(r'^(đáp án:|answer:|a:|ans:|response:|output:)\s*', '', answer, flags=re.IGNORECASE)
+    # Bỏ dấu tiếng Việt nếu có
+    answer = re.sub(r'[^\w\s\u0080-\uFFFF]', '', answer)
     return answer.strip().lower()
 
 def build_prompt(question):
+    """Xây dựng system prompt tối ưu cho solver"""
     is_viet = any(c in question for c in
         'àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợ'
         'ùúủũụưứừửữựỳýỷỹỵđÀÁẢÃẠĂẮẰẲẴẶÂẤẦẨẪẬÈÉẺẼẸÊẾỀỂỄỆÌÍỈĨỊ'
         'ÒÓỎÕỌÔỐỒỔỖỘƠỚỜỞỠỢÙÚỦŨỤƯỨỪỬỮỰỲÝỶỸỴĐ')
+    
     if is_viet:
         return (
-            "Bạn là bot trả lời captcha. Trả lời BẰNG TIẾNG VIỆT, ngắn nhất có thể (1-3 từ tối đa).\n"
+            "Bạn là solver captcha CamPC. Trả lời CẢ BẰNG TIẾNG VIỆT, ngắn gọn tối đa 1-3 từ.\n"
             "Quy tắc TUYỆT ĐỐI:\n"
-            "- Chỉ trả lời từ/cụm từ, KHÔNG giải thích, KHÔNG câu đầy đủ\n"
-            "- Toán học: chỉ ghi kết quả là số\n"
-            "- Màu sắc, động vật, đồ vật: tên tiếng Việt\n"
-            "- Không dùng dấu chấm, phẩy hay ký tự thừa\n"
-            "- KHÔNG được trả lời bằng tiếng Anh\n\n"
-            f"Câu hỏi: {question}\nĐáp án:"
+            "- CHỈ trả lời từ/con số, KHÔNG giải thích, KHÔNG câu đầy đủ\n"
+            "- Toán học: chỉ ghi số\n"
+            "- Đếm động vật/vật: chỉ ghi số\n"
+            "- Màu sắc, tên vật: ghi đúng tên tiếng Việt\n"
+            "- Không dùng dấu, không comment, không thinking\n"
+            "- TUYỆT ĐỐI không dùng tiếng Anh\n"
+            f"\nCâu hỏi: {question}\nĐáp án:"
         )
+    
     return (
-        "Captcha bot. English answer only, 1-3 words max, no punctuation.\n"
-        "Math: number only. Colors/animals: exact English name.\n\n"
-        f"Question: {question}\nAnswer:"
+        "You are CamPC captcha solver bot. Answer ONLY in English, max 1-3 words, NO punctuation.\n"
+        "STRICT rules:\n"
+        "- Answer ONLY the word/number, NO explanation\n"
+        "- Math/count: number ONLY\n"
+        "- Colors/animals: exact English name\n"
+        "- No punctuation, no thinking tags, no commentary\n"
+        "- Keep answer under 20 characters\n"
+        f"\nQuestion: {question}\nAnswer:"
     )
 
 @app.route('/campc', methods=['GET'])
@@ -749,6 +771,7 @@ def flask_serve_payload_js():
 
 @app.route('/api/solve', methods=['POST', 'OPTIONS'])
 def solve_captcha():
+    """Enhanced captcha solver với logic thông minh"""
     if request.method == 'OPTIONS':
         return '', 200
     if not is_safe_request(request):
@@ -769,6 +792,9 @@ def solve_captcha():
         return jsonify({'error': 'No API keys available'}), 500
 
     system_prompt = build_prompt(question)
+    
+    # Xác định mode giải dựa trên câu hỏi
+    mode = detect_question_mode(question)
 
     for api_key in keys:
         models = fetch_models_for_key(api_key)
@@ -776,19 +802,26 @@ def solve_captcha():
 
         for model in models:
             try:
+                # Tối ưu payload dựa trên model
+                payload = {
+                    'model': model,
+                    'messages': [{'role': 'user', 'content': system_prompt}],
+                    'temperature': 0,
+                    'max_tokens': 15,
+                    'stop': ['\n', '.', ',', '|', ':', ';']
+                }
+                
+                # Thêm top_p cho models cần sự đa dạng thấp
+                if '70b' in model.lower() or '90b' in model.lower():
+                    payload['top_p'] = 0.1
+                
                 resp = requests.post(
                     'https://api.groq.com/openai/v1/chat/completions',
                     headers={
                         'Authorization': f'Bearer {api_key}',
                         'Content-Type': 'application/json'
                     },
-                    json={
-                        'model': model,
-                        'messages': [{'role': 'user', 'content': system_prompt}],
-                        'temperature': 0,
-                        'max_tokens': 12,
-                        'stop': ['\n', '.', ',']
-                    },
+                    json=payload,
                     timeout=8
                 )
 
@@ -797,8 +830,14 @@ def solve_captcha():
                     raw = resp_data.get('choices', [{}])[0].get('message', {}).get('content', '')
                     if raw:
                         answer = clean_answer(raw)
-                        if 0 < len(answer) < 50:
-                            return jsonify({'answer': answer})
+                        
+                        # Validate đáp án dựa trên mode
+                        if validate_answer(answer, question, mode):
+                            return jsonify({
+                                'answer': answer,
+                                'mode': mode,
+                                'model_used': model
+                            })
 
                 elif resp.status_code == 429:
                     key_exhausted = True
@@ -810,13 +849,51 @@ def solve_captcha():
                     key_exhausted = True
                     break
 
-            except Exception:
+            except Exception as e:
                 continue
 
         if key_exhausted:
             continue
 
     return jsonify({'error': 'All keys and models failed'}), 500
+
+def detect_question_mode(question):
+    """Xác định loại câu hỏi để tối ưu giải"""
+    q_lower = question.lower()
+    
+    if any(word in q_lower for word in ['mấy', 'bao nhiêu', 'số', 'count', 'how many', 'tính']):
+        return 'math'
+    elif any(word in q_lower for word in ['màu', 'color', 'sắc', 'hue']):
+        return 'color'
+    elif any(word in q_lower for word in ['vật', 'animal', 'động vật', 'tên', 'name', 'what is']):
+        return 'identify'
+    elif any(word in q_lower for word in ['chọn', 'select', 'choose', 'which']):
+        return 'choice'
+    else:
+        return 'general'
+
+def validate_answer(answer, question, mode):
+    """Validate đáp án dựa trên mode"""
+    if not answer or len(answer) > 50:
+        return False
+    
+    if mode == 'math':
+        # Chỉ chấp nhận số
+        return bool(re.match(r'^\d+$', answer))
+    elif mode == 'color':
+        # Chỉ chấp nhận màu hợp lệ
+        valid_colors = ['red', 'blue', 'green', 'yellow', 'white', 'black', 'orange', 'purple', 'pink',
+                       'đỏ', 'xanh', 'vàng', 'trắng', 'đen', 'cam', 'tím', 'hồng', 'nâu', 'xám']
+        return any(color in answer for color in valid_colors)
+    elif mode == 'identify':
+        # Chỉ chấp nhận từ đơn hoặc cụm từ ngắn
+        return 1 <= len(answer.split()) <= 3
+    elif mode == 'choice':
+        # Chỉ chấp nhận từ đơn
+        return len(answer.split()) <= 2
+    else:
+        # General: chấp nhận nếu hợp lý
+        return 1 <= len(answer.split()) <= 4
 
 @app.route('/', defaults={'path': ''})
 @app.route('/<path:path>')
